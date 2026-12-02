@@ -72,6 +72,10 @@ Profile root defaults: macOS `~/Library/Application Support/Google/Chrome`, Linu
 profile that lives elsewhere places a lease copy there through `ssh HOST python3 -` (this
 script's own source on stdin, nothing installed remotely). Names must match each machine's
 `CHROME_LANES_MACHINE`. Remote copies are trusted until `--ttl` runs out (default 4 h).
+The copy is written without reading the leases already on that machine: a session that holds
+the turn there is not checked and not told, and its lease file is replaced when it is on the
+same profile. The snippet's SessionStart hook runs `snapshot` without `--peers`, so the other
+machines' lists are as old as your last `snapshot --peers`.
 
 ## Harness snippets
 
@@ -94,7 +98,8 @@ so they exist for Claude Code only. Codex and OpenCode sessions can still run `c
 
 - `--cached` with no snapshot: exit 3 and the command to fix it.
 - Chrome's profile list unreadable: exit 1, nothing written.
-- A name that matches nothing or several rows: exit 2, `NO MATCH` or `AMBIGUOUS`.
+- `claim`, `release` and `open` with a name that matches nothing or several rows: exit 2,
+  `NO MATCH` or `AMBIGUOUS`. `lookup` prints every matching row and exits 2 only when there is none.
 - A storage file that cannot be parsed is skipped and counted. A row without an id then says
   `(unreadable storage, N files)`, never `(never connected)`.
 - A lease whose timestamp cannot be read counts as stuck, so it cannot hold the turn forever.
@@ -106,7 +111,13 @@ so they exist for Claude Code only. Codex and OpenCode sessions can still run `c
 
 ## Limitations
 
-- The lease is a convention, not a lock. Only sessions that run `claim` respect it.
+- The lease is a convention, not a lock. Only sessions that run `claim` respect it. The tool
+  never talks to the extension, so it cannot tell which browser a session selected.
+- Idle time is counted from the guard hook's last stamp. Without the hook (Codex, OpenCode, or
+  Claude Code before you merge the snippet) a holder counts as idle `CHROME_LANES_STALE_MINUTES`
+  after its claim, even while it works. Claiming again resets the clock.
+- `--wait` polls every 10 seconds. Waiting sessions have no order: the first one to poll after
+  a release gets the turn.
 - The test suite runs on Ubuntu and macOS in CI. The tool itself was exercised by hand on macOS
   only. The Linux and Windows profile paths, the `open` commands and the Windows pid check were
   never run by hand.

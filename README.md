@@ -34,18 +34,23 @@ chrome-lanes fixes this from the outside, without touching the extension:
   chrome-lanes gives it with `select_browser`, which asks nothing of the other windows.
 - **One session at a time, by agreement.** `claim` gives one session the Chrome turn and tells
   the others who holds it, in which project, and for how long it has been idle. They queue with
-  `--wait` and get the turn when it is released. A holder that walks away is taken over after 15
-  idle minutes, so a forgotten session cannot block everyone.
-- **A session knows when it lost the turn.** A hook stamps each browser call. If another session
-  took over, the old holder's next browser call is stopped once with a note saying who took it,
-  instead of quietly clicking in someone else's profile.
+  `--wait`, which polls every 10 seconds, and the first one to poll after a release gets the
+  turn. A holder that walks away is taken over after 15 idle minutes, so a forgotten session
+  cannot block everyone.
+- **A session knows when it lost the turn.** In Claude Code a hook stamps each browser call. If
+  another session took over, the old holder's next browser call is stopped once with a note
+  saying who took it, instead of quietly clicking in someone else's profile. Codex and OpenCode
+  have no such hook: there a holder counts as idle 15 minutes after its claim and gets no note.
 - **Background jobs that never steal a person's turn.** A scheduled job claims with
   `--no-takeover` and waits behind you, even when your session looks idle.
-- **More than one machine.** Profiles on another machine show up in the same list over ssh, and
-  a claim there places the lease on that machine too, so its sessions see HELD as well.
-- **A second lane beside it.** The Playwright MCP in extension mode works only in one dedicated
-  profile that holds none of your sign-ins. It needs no turn, so a research job can run there
-  while another session holds Claude in Chrome.
+- **More than one machine.** `snapshot --peers` fetches another machine's profiles over ssh into
+  the same list. A claim on one of them places a copy of the lease on that machine, so sessions
+  that claim there afterwards see HELD. It does not check that machine for a session that
+  already holds the turn there.
+- **A second lane beside it.** The Playwright MCP in extension mode reaches only the profile
+  where you installed its extension. Keep that one profile signed out of your accounts and a
+  research job can run there while another session holds Claude in Chrome. This lane is a setup
+  guide and a start wrapper. It takes no part in the lease.
 
 What this makes possible: several agents on one machine using your real browser on the same day,
 each in the profile it was meant for, queueing instead of colliding, with no prompts in your
@@ -123,9 +128,15 @@ A coding agent starts every session cold and ends it abruptly. The next session 
 baseline and no record of where the last one stopped. `session-start` prints the branch,
 ahead/behind, uncommitted files, the last session note and the open tracker items. `session-wrap`
 writes a dated note seeded from `git log`, and with `--post` sends its "next session starts here"
-line to the tracker. A markdown ledger is the default tracker. The Linear adapter exists and is
-untested against the live API. Adding GitHub Issues or Jira is one file
-([session-hooks/CONTRIBUTING.md](session-hooks/CONTRIBUTING.md) ships a `gh` skeleton).
+line to the tracker. A markdown ledger is the default tracker.
+
+The Linear adapter posts the wrap's "next session starts here" line to Linear, as a comment on
+one issue or as a new issue, and reads the team's open issues at session start. Its first
+version was run against the live API once, on 2026-10-02: list issues, comment on an issue,
+create an issue. What that run led to (the state filter, the "of more" count, labels and state
+on a new issue) is tested with a fake transport and was not run live. Adding GitHub Issues or
+Jira is one file ([session-hooks/CONTRIBUTING.md](session-hooks/CONTRIBUTING.md) ships a `gh`
+skeleton).
 
 ```
 $ session-start

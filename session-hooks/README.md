@@ -5,9 +5,10 @@ checked baseline at the start and a written handoff note at the end. `session-st
 the branch, ahead/behind, uncommitted files, the last session note and the open tracker items.
 `session-wrap` writes a dated note (What changed, Decisions, Next session starts here, Open
 questions) seeded from `git log`. Claude Code, Codex, OpenCode or a plain shell all run the same
-command and get the same baseline. A markdown ledger is the default tracker, a Linear adapter
-ships (see Limitations for what ran against the live API), and adding GitHub Issues or Jira is
-one file ([CONTRIBUTING.md](CONTRIBUTING.md)).
+command and get the same baseline. A markdown ledger is the default tracker. The Linear adapter
+posts the wrap's "next session starts here" line to Linear, as a comment on one issue or as a
+new issue, and reads the team's open issues at session start (Limitations says what ran against
+the live API). Adding GitHub Issues or Jira is one file ([CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Setup in 60 seconds
 
@@ -110,9 +111,11 @@ prints, one to run `session-start` first, one to run `session-wrap --next "..."`
 
 ## Limitations
 
-- The Linear adapter was run against the live API on 2026-10-02: listing issues, adding a
-  comment, creating an issue. Other shapes (labels, states) follow Linear's public GraphQL docs.
-  The tests use a fake transport.
+- The first version of the Linear adapter was run against the live API once, on 2026-10-02, in
+  one workspace: listing a team's open issues, adding a comment to an issue, creating an issue.
+  What that run led to (the `states` filter, the "of more" count, `labels` and `state` on a new
+  issue, the extra fields in the start block) follows Linear's public GraphQL docs, is tested
+  with a fake transport and was not run live.
 - The session start is read from a transcript only when the harness sends `transcript_path`
   (Claude Code does). Elsewhere, set `SESSION_START_TIME` or pass `--since`.
 - The Codex fragment follows the Claude Code hook shape. It has not been run inside Codex.
