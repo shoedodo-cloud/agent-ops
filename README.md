@@ -9,6 +9,21 @@ guards against happened at least once.
 The first tool, and the reason this repo exists, is **chrome-lanes**: it lets several agent
 sessions share Claude in Chrome without fighting over it.
 
+## A day with these tools
+
+1. A session opens in a repo. `session-start` prints the branch, ahead/behind, uncommitted files,
+   the last session note and the open tracker items.
+2. At the same session start, `pull-gate` fetches and classifies what came in. A new hook script is
+   listed as EXECUTABLE and waits for you to read it. Nothing from it has run.
+3. A second session needs your browser while the first one holds it. `chrome-lanes claim work`
+   answers HELD, with the holder's project and idle time. With `--wait 590` it queues, and it
+   gets the turn after the first session runs `chrome-lanes release --all`.
+4. The session ends. In Claude Code a SessionEnd hook runs `session-wrap`, which writes a dated
+   note seeded from `git log`. It skips this when the agent already wrote a note.
+5. A nightly backup has failed every run for a week while its timestamp kept moving. At the next
+   session start `job-health headline` prints it in bold as FAILING. A job that did not run at
+   all shows as STALE.
+
 ## Start here: chrome-lanes
 
 Claude in Chrome lets an agent work in your real browser, with your sign-ins. Out of the box it
@@ -70,6 +85,7 @@ it works when every session follows it, which the paragraph in
 | [secret-sweep](secret-sweep/) | A token or an `.env` file lands in a repo before anyone reads the diff. | Scans tracked files or full history for credential file names and token shapes. Never prints a match. |
 | [context-hygiene](context-hygiene/) | An agent trusts a stale summary, or its memory after a compaction, over the files. | Prints a file inventory at session start and makes every compaction visible to the agent. |
 | [session-usage](session-usage/) | Nothing shows what one session and its subagents used. | Reads the local transcript and prints tokens per model and per subagent, with a list-price estimate. |
+| [ask](ask/) | An agent that needs your yes waits in a chat you are not reading, and the question dies with the session. | A file mailbox: the session leaves a question, you answer in the same file, it reads the answer later. Body text can never pose as an answer. |
 
 ## Install
 
@@ -86,8 +102,6 @@ folder, so tools that load `lib/`, `probes/` or `trackers/` from beside themselv
 `./install.sh --list` lists the modules. `./install.sh --uninstall <module>` removes one. The
 installer never edits a config file, never downloads anything and never uses sudo.
 
-Then read the setup steps the installer prints.
-
 ## Works with
 
 "snippet, unverified" means the README gives a fragment for that harness that was never run in it.
@@ -102,6 +116,7 @@ Then read the setup steps the installer prints.
 | secret-sweep | git hook | git hook | git hook | shell, CI |
 | context-hygiene | hook | snippet, unverified (no compaction announce) | shell | shell |
 | session-usage | shell | shell (`--codex`) | n/a | n/a |
+| ask | shell | shell | shell | shell, cron |
 
 ## The tools
 
@@ -253,6 +268,44 @@ Thread usage (claude-code, 1 h 12 min)
 
 Fails by: no session id or no transcript exits 2 and says where it looked. A model with no price
 shows `n/a` and is left out of the total.
+
+### ask
+
+An agent that needs your yes waits in a chat you are not reading. `ask` gives it a file mailbox:
+`send` a question, `list` and `answer` it, `wait` reads the answer. Answers start only under a
+heading with a random per-file token, so body text can never answer its own question. Ported from
+a private tool on 2026-12-02. One round trip was run by hand on macOS.
+
+```
+$ ask list
+OPEN 3m 20300115T094945Z_desk_api_0dc0 api@desk needs:answer - Drop the old users table?
+```
+
+Fails by: a missing folder, an unreadable file or a sync conflict exits 2 and names it.
+
+## What the notes-and-ledger design could not carry
+
+session-hooks and context-hygiene are my first design. Each session leaves a dated note. Open
+items go into one markdown ledger. Files are labelled SOURCE, DERIVED or WORKING. It worked for
+one or two projects.
+
+Across dozens of projects and two machines it stopped working. The ledger grew past 300 open
+lines, about 90 of them older than 30 days, and nobody read it. I retired a generated morning
+summary of it for the same reason. Agents wrote their own housekeeping into the list I read, so my
+real to-dos drowned. Several sessions asked me the same question in different chats.
+
+What replaced it in my own setup:
+
+- My task list holds only what I have to do. An agent's leftovers stay in the agents' own record.
+- A session that stops on a question writes one "stop note" line. A script builds a single board
+  of what waits for me from those lines.
+- A file mailbox where a session leaves a question, built so message text cannot pose as an answer.
+- One long-lived coordinator session starts hand-overs. It answers "keep going" when the work is
+  inside what I already approved.
+- One scheduler runs every recurring job, instead of one scheduled job per project.
+
+The first is a working rule. The mailbox is in this repo as [ask](ask/). The board, the
+coordinator and the scheduler are not here yet.
 
 ## How every tool behaves
 

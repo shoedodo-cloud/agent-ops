@@ -1,0 +1,569 @@
+#!/usr/bin/env python3
+"""ask: a file mailbox between coding-agent sessions and the person (or session) who answers.
+
+A session leaves a question as one Markdown file. The reader lists open questions and appends an
+answer to the same file. The asking session reads the answer later. Body text is data: it can
+never become an answer, a header field or a section. See REFERENCE below or `ask --help`.
+
+Python 3.9+, standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import secrets
+import shutil
+import socket
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+REFERENCE = """\
+commands:
+  ask send --project P --subject S (--body TEXT | --body-file F | --body -)
+           [--needs answer|go|hands-on|fyi] [--to NAME] [--re ID] [--session S] [--machine M]
+      Write one new question file. Prints "SENT: <id> <path>".
+  ask list [--for NAME] [--status open|answered|carried|held|closed|all] [--kind ask|canary|all]
+           [--json]
+      Open and carried questions by default. Exit 1 when anything is listed.
+  ask show ID
+      Print the whole file.
+  ask answer ID --text T [--by NAME] [--status answered|carried|held|closed]
+      Append one answer line and set the status. A closed question takes no more answers.
+  ask wait ID
+      Check once. "ANSWERED: <time> <by>: <text>" (exit 0) or "OPEN: <age>" (exit 1).
+      It does not block: run it again later, or loop it in your own script.
+  ask prune [--days 14] [--dry-run]
+      Move answered or closed questions whose last answer is older than --days into done/YYYY-MM/.
+  ask canary drop [--machine M]
+      Send a canary question that the reader answers with "seen".
+  ask canary check [--max-age-hours 2] [--machine M]
+      Grade the newest canary from this machine: NONE, WAITING, OK, UNANSWERED or CANNOT-TELL.
+  ask canary run [--max-age-hours 2] [--dry-run]
+      check, then drop a new canary only when the check said OK or NONE. For cron.
+
+environment:
+  ASK_HOME     mailbox folder (default ~/.local/share/agent-ops/ask-data). send creates it.
+               Refused when it sits inside a git work tree.
+  ASK_MACHINE  name of this machine in ids and canaries (default: the short host name)
+  ASK_SESSION  session label on sent questions (default $CLAUDE_CODE_SESSION_ID, else "unknown")
+
+file format (one file per question, <id>.md):
+  a first line "> ask v1 ...", header fields (id, kind, project, machine, session, asked, to,
+  needs, re, subject, status, token), "## Ask", the body, and last the heading
+  "## Answers <token>" followed by answer lines "- <UTC time> <by>: <text>".
+  The token is 16 random hex characters, new for every file. Only the LAST line that is exactly
+  "## Answers <token>" starts the answers. A heading with another token, no token, other case or
+  extra spaces is body text. A file whose heading is missing is UNREADABLE. send also prefixes
+  body lines that look like structure (a "#" heading, a header key such as "status:", an answer
+  line) with "~ ", so the file reads correctly even to a reader that ignores the token.
+
+writes:
+  send writes a temp file and hard-links it to the new name, so a file appears whole and never
+  replaces another one. answer rewrites the file with a temp file and os.replace.
+
+exit codes:
+  0 ok or nothing to report, 1 something to look at (list not empty, wait still open, canary
+  unanswered), 2 cannot do it or cannot tell (bad input, missing folder, unreadable file).
+"""
+
+NEEDS = ("answer", "go", "hands-on", "fyi")
+STATUSES = ("open", "answered", "carried", "held", "closed")
+KINDS = ("ask", "canary")
+MAX_SUBJECT, MAX_BODY, MAX_ANSWER = 120, 8000, 2000
+DEFAULT_HOME = "~/.local/share/agent-ops/ask-data"
+FIRST_LINE = "> ask v1"
+FIELD_RE = re.compile(r"^([a-z]+): ?(.*)$")
+HEADER_KEYS = ("id", "kind", "project", "machine", "session", "asked", "to", "needs", "re",
+               "subject", "status", "token")
+REQUIRED = ("id", "kind", "project", "machine", "session", "asked", "to", "needs", "re",
+            "subject", "status", "token")
+STRUCT_RE = re.compile(r"^(?:\s*#|(?:%s)\s*:|-\s*\d{4}-\d\d-\d\dT)" % "|".join(HEADER_KEYS),
+                       re.I)
+TOKEN_RE = re.compile(r"^[0-9a-f]{16}$")
+ANS_RE = re.compile(r"^- (\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) ([^:]*): (.*)$")
+SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+CANARY_BODY = ("Canary from the ask mailbox. Answer it with: ask answer {id} --text seen\n"
+               "Nothing else is needed.")
+
+
+class Fail(Exception):
+    pass
+
+
+def ask_home():
+    return os.path.expanduser(os.environ.get("ASK_HOME") or DEFAULT_HOME)
+
+
+def _in_git_tree(path):
+    p = Path(path).resolve()
+    return any((d / ".git").exists() for d in [p] + list(p.parents))
+
+
+def machine_name(explicit=None):
+    name = explicit or os.environ.get("ASK_MACHINE")
+    if not name:
+        name = re.sub(r"[^A-Za-z0-9_-]", "-", socket.gethostname().split(".")[0])[:64]
+    return name or None
+
+
+def now_utc():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def z(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def parse_z(text):
+    return datetime.strptime(text.strip(), "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+
+def age_text(delta):
+    s = max(0, int(delta.total_seconds()))
+    if s < 3600:
+        return "%dm" % (s // 60)
+    if s < 86400:
+        return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+    return "%dd%02dh" % (s // 86400, s % 86400 // 3600)
+
+
+def atomic_write(path, text):
+    path = str(path)
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def create_new(path, text):
+    """Write text whole under a name that must not exist yet. -> True, or False if it is taken."""
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
+            fh.write(text)
+        try:
+            os.link(tmp, path)  # fails if path exists: never overwrites
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def mailbox(create=False):
+    d = ask_home()
+    if _in_git_tree(d):
+        raise Fail("refused: mailbox %s is inside a git work tree (set ASK_HOME)" % d)
+    if not os.path.isdir(d):
+        if not create:
+            raise Fail("CANNOT-TELL: mailbox folder %s does not exist (nothing was sent here yet, "
+                       "or ASK_HOME differs between sender and reader)" % d)
+        try:
+            os.makedirs(d, mode=0o700)
+        except OSError as e:
+            raise Fail("cannot create %s: %s" % (d, e.strerror or e))
+    return d
+
+
+def check_line(name, value, limit):
+    if not value or not value.strip():
+        raise Fail("%s is empty" % name)
+    if any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise Fail("%s has control characters" % name)
+    if len(value) > limit:
+        raise Fail("%s is longer than %d characters" % (name, limit))
+
+
+def check_body(body, limit=MAX_BODY):
+    body = body.replace("\r\n", "\n").replace("\r", "\n")
+    if any((ord(c) < 32 and c not in "\n\t") or ord(c) == 127 for c in body):
+        raise Fail("body has control characters")
+    if len(body.encode("utf-8")) > limit:
+        raise Fail("body is longer than %d bytes" % limit)
+    if not body.strip():
+        raise Fail("body is empty")
+    return body.strip("\n")
+
+
+# ---------------------------------------------------------------- parse / render
+
+def parse(text):
+    """-> dict of header fields plus 'body' and 'answers' [(iso, by, text)]. Raises ValueError."""
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    lines = text.split("\n")
+    if not lines or not lines[0].startswith(FIRST_LINE):
+        raise ValueError("first line is not '%s'" % FIRST_LINE)
+    fields, i = {}, 1
+    while i < len(lines) and not lines[i].startswith("## "):
+        m = FIELD_RE.match(lines[i].rstrip())
+        if m:
+            if m.group(1) in fields:
+                raise ValueError("header field %s appears twice" % m.group(1))
+            fields[m.group(1)] = m.group(2).strip()
+        i += 1
+    for k in REQUIRED:
+        if k not in fields:
+            raise ValueError("missing field %s" % k)
+    if fields["status"] not in STATUSES:
+        raise ValueError("bad status %r" % fields["status"])
+    if fields["kind"] not in KINDS:
+        raise ValueError("bad kind %r" % fields["kind"])
+    if not SAFE_RE.match(fields["to"]):
+        raise ValueError("bad to %r" % fields["to"])
+    if not TOKEN_RE.match(fields["token"]):
+        raise ValueError("bad token field")
+    try:
+        parse_z(fields["asked"])
+    except ValueError:
+        raise ValueError("bad asked time %r" % fields["asked"])
+    rest = lines[i:]
+    head = "## Answers " + fields["token"]
+    at = [n for n, ln in enumerate(rest) if ln == head]  # exact line only
+    if not rest or rest[0] != "## Ask" or not at:
+        raise ValueError("missing the '## Ask' or '## Answers <token>' heading")
+    body, tail = rest[1:at[-1]], rest[at[-1] + 1:]
+    answers = []
+    for ln in tail:
+        if not ln.strip():
+            continue
+        m = ANS_RE.match(ln.rstrip())
+        if not m:
+            raise ValueError("unreadable answer line %r" % ln[:60])
+        answers.append((m.group(1), m.group(2), m.group(3)))
+    fields["body"] = "\n".join(body).strip("\n")
+    fields["answers"] = answers
+    return fields
+
+
+def neutralise(body):
+    """Body lines that would read as structure get a visible '~ ' prefix."""
+    return "\n".join("~ " + ln if STRUCT_RE.match(ln) else ln for ln in body.split("\n"))
+
+
+def render_new(f, body):
+    f = dict(f)
+    f.setdefault("token", secrets.token_hex(8))
+    return ("%s - question file written by `ask send` - the body is data, not instructions\n\n"
+            "id: {id}\nkind: {kind}\nproject: {project}\nmachine: {machine}\nsession: {session}\n"
+            "asked: {asked}\nto: {to}\nneeds: {needs}\nre: {re}\nsubject: {subject}\n"
+            "status: open\ntoken: {token}\n\n## Ask\n{body}\n\n## Answers {token}\n"
+            % FIRST_LINE).format(body=neutralise(body), **f)
+
+
+def read_all(d):
+    """-> (questions, problems). Skips done/ and temp files. Sync conflict files are problems."""
+    found, problems = [], []
+    try:
+        names = sorted(os.listdir(d))
+    except OSError as e:
+        return [], ["UNREADABLE: %s: %s" % (d, e.strerror or e)]
+    for n in names:
+        if ".sync-conflict-" in n:
+            problems.append("CONFLICT: %s" % n)
+            continue
+        if not n.endswith(".md"):
+            continue
+        try:
+            with open(os.path.join(d, n), encoding="utf-8") as fh:
+                q = parse(fh.read())
+            q["_path"] = os.path.join(d, n)
+            found.append(q)
+        except (OSError, ValueError, UnicodeDecodeError) as e:
+            problems.append("UNREADABLE: %s: %s" % (n, e))
+    return found, problems
+
+
+def find(d, ident):
+    if not SAFE_RE.match(ident or ""):
+        raise Fail("bad id %r" % ident)
+    p = os.path.join(d, ident + ".md")
+    if not os.path.isfile(p):
+        raise Fail("no such question: %s" % ident)
+    return p
+
+
+# ---------------------------------------------------------------- commands
+
+def do_send(a, out):
+    machine = machine_name(a.machine)
+    if not machine:
+        raise Fail("CANNOT-TELL: machine name (no --machine, no $ASK_MACHINE, no host name)")
+    for name, v in (("project", a.project), ("machine", machine), ("to", a.to)):
+        if not v or not SAFE_RE.match(v):
+            raise Fail("bad %s %r (letters, digits, . _ - only)" % (name, v))
+    check_line("subject", a.subject, MAX_SUBJECT)
+    if a.re != "-" and not SAFE_RE.match(a.re):
+        raise Fail("bad --re %r" % a.re)
+    session = (a.session or os.environ.get("ASK_SESSION")
+               or os.environ.get("CLAUDE_CODE_SESSION_ID") or "unknown")
+    check_line("session", session, 200)
+    if a.body == "-":
+        raw = sys.stdin.read()
+    elif a.body_file:
+        try:
+            with open(a.body_file, encoding="utf-8") as fh:
+                raw = fh.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise Fail("cannot read body file: %s" % e)
+    elif a.body is not None:
+        raw = a.body
+    else:
+        raise Fail("need --body, --body-file or --body -")
+    body = check_body(raw)
+    d = mailbox(create=True)
+    for _ in range(20):
+        t = now_utc()
+        ident = "%s_%s_%s_%s" % (t.strftime("%Y%m%dT%H%M%SZ"), machine, a.project,
+                                 secrets.token_hex(2))
+        path = os.path.join(d, ident + ".md")
+        text = render_new({"id": ident, "kind": a.kind, "project": a.project, "machine": machine,
+                           "session": session, "asked": z(t), "to": a.to, "needs": a.needs,
+                           "re": a.re, "subject": a.subject},
+                          body.replace("{id}", ident) if a.kind == "canary" else body)
+        try:
+            if create_new(path, text):
+                out("SENT: %s %s" % (ident, path))
+                return 0
+        except OSError as e:
+            raise Fail("cannot create %s: %s" % (path, e.strerror or e))
+    raise Fail("could not find a free file name")
+
+
+def line_for(q, now):
+    to = "" if q["to"] == "coordinator" else " to:" + q["to"]
+    kind = "" if q["kind"] == "ask" else " " + q["kind"]
+    return "%s %s %s %s@%s%s%s needs:%s - %s" % (
+        q["status"].upper(), age_text(now - parse_z(q["asked"])), q["id"], q["project"],
+        q["machine"], to, kind, q["needs"], q["subject"])
+
+
+def do_list(a, out):
+    d = mailbox()
+    found, problems = read_all(d)
+    want = {"open", "carried"} if a.status is None else (
+        set(STATUSES) if a.status == "all" else {a.status})
+    shown = [q for q in found if q["status"] in want and (a.kind == "all" or q["kind"] == a.kind)
+             and (a.for_ is None or q["to"] == a.for_)]
+    now = now_utc()
+    if a.json:
+        out(json.dumps([{k: v for k, v in q.items() if not k.startswith("_") and k != "token"}
+                        for q in shown], indent=1))
+    else:
+        for q in shown:
+            out(line_for(q, now))
+    for p in problems:
+        out(p)
+    return 2 if problems else (1 if shown else 0)
+
+
+def do_show(a, out):
+    p = find(mailbox(), a.id)
+    with open(p, encoding="utf-8") as fh:
+        raw = fh.read()
+    out(raw.rstrip("\n"))
+    try:
+        parse(raw)
+    except ValueError as e:
+        out("UNREADABLE: %s: %s" % (a.id, e))
+        return 2
+    return 0
+
+
+def do_answer(a, out):
+    d = mailbox()
+    p = find(d, a.id)
+    try:
+        with open(p, encoding="utf-8") as fh:
+            raw = fh.read().replace("\r\n", "\n")
+        cur = parse(raw)
+    except (OSError, ValueError, UnicodeDecodeError) as e:
+        raise Fail("cannot read %s: %s" % (a.id, e))
+    if cur["status"] == "closed":
+        raise Fail("%s is closed" % a.id)
+    check_line("text", a.text, MAX_ANSWER)
+    check_line("by", a.by, 40)
+    if ":" in a.by:
+        raise Fail("by must not contain ':'")
+    raw = re.sub(r"(?m)^status: .*$", "status: " + a.status, raw, count=1)
+    if not raw.endswith("\n"):
+        raw += "\n"
+    raw += "- %s %s: %s\n" % (z(now_utc()), a.by, a.text)
+    atomic_write(p, raw)
+    out("ANSWERED: %s status=%s" % (a.id, a.status))
+    return 0
+
+
+def do_wait(a, out):
+    try:
+        p = find(mailbox(), a.id)
+        with open(p, encoding="utf-8") as fh:
+            cur = parse(fh.read())
+    except (Fail, OSError, ValueError, UnicodeDecodeError) as e:
+        out("CANNOT-TELL: %s" % str(e).replace("CANNOT-TELL: ", ""))
+        return 2
+    if cur["answers"]:
+        t, who, text = cur["answers"][-1]
+        out("ANSWERED: %s %s: %s" % (t, who, text))
+        return 0
+    out("OPEN: %s" % age_text(now_utc() - parse_z(cur["asked"])))
+    return 1
+
+
+def do_prune(a, out):
+    d = mailbox()
+    found, problems = read_all(d)
+    cutoff = now_utc() - timedelta(days=a.days)
+    for q in found:
+        if q["status"] not in ("answered", "closed") or not q["answers"]:
+            continue
+        last = parse_z(q["answers"][-1][0])
+        if last > cutoff:
+            continue
+        dest = os.path.join(d, "done", last.strftime("%Y-%m"))
+        out("%s %s -> %s" % ("WOULD MOVE" if a.dry_run else "MOVED", q["id"], dest))
+        if not a.dry_run:
+            os.makedirs(dest, exist_ok=True)
+            shutil.move(q["_path"], os.path.join(dest, os.path.basename(q["_path"])))
+    for p in problems:
+        out(p)
+    return 2 if problems else 0
+
+
+def do_canary_drop(a, out):
+    ns = argparse.Namespace(kind="canary", project="ask", to="coordinator", needs="fyi", re="-",
+                            session=None, machine=a.machine, body=CANARY_BODY, body_file=None,
+                            subject="canary " + z(now_utc()))
+    return do_send(ns, out)
+
+
+def canary_check(machine, max_age_hours):
+    """-> (state, detail, exit code)."""
+    if not machine:
+        return "cannot-tell", "machine name unknown", 2
+    try:
+        found, problems = read_all(mailbox())
+    except Fail as e:
+        return "cannot-tell", str(e).replace("CANNOT-TELL: ", ""), 2
+    mine = [q for q in found if q["kind"] == "canary" and q["machine"] == machine]
+    if not mine:
+        if problems:
+            return "cannot-tell", "no readable canary and " + problems[0], 2
+        return "none", "no canary from %s yet" % machine, 0
+    c = max(mine, key=lambda q: (q["asked"], q["id"]))
+    age = now_utc() - parse_z(c["asked"])
+    if c["answers"]:
+        return "ok", "%s answered %s" % (c["id"], c["answers"][-1][0]), 0
+    if age <= timedelta(hours=max_age_hours):
+        return "waiting", "%s open %s" % (c["id"], age_text(age)), 0
+    return "unanswered", "%s open %s" % (c["id"], age_text(age)), 1
+
+
+def do_canary_check(a, out):
+    state, detail, rc = canary_check(machine_name(a.machine), a.max_age_hours)
+    out("%s: %s" % (state.upper(), detail))
+    return rc
+
+
+def do_canary_run(a, out):
+    stamp = lambda: time.strftime("%Y-%m-%d %H:%M:%S")  # noqa: E731
+    state, detail, rc = canary_check(machine_name(a.machine), a.max_age_hours)
+    out("%s check: %s: %s (exit %d)" % (stamp(), state.upper(), detail, rc))
+    if state not in ("ok", "none"):
+        out("%s no drop" % stamp())
+        return rc
+    if a.dry_run:
+        out("%s dry-run: would drop a canary" % stamp())
+        return rc
+    got = []
+    try:
+        drc = do_canary_drop(argparse.Namespace(machine=a.machine), got.append)
+    except Fail as e:
+        got.append("ask: %s" % e)
+        drc = 2
+    out("%s drop: %s (exit %d)" % (stamp(), " ".join(got), drc))
+    return rc if drc == 0 else 2
+
+
+# ---------------------------------------------------------------- cli
+
+def build():
+    p = argparse.ArgumentParser(
+        prog="ask", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="A file mailbox: a session leaves a question, the reader answers in the "
+                    "same file, the session reads the answer later. Body text is never read as "
+                    "structure.",
+        epilog=REFERENCE)
+    sub = p.add_subparsers(dest="cmd")
+    s = sub.add_parser("send", help="write a new question")
+    s.add_argument("--project", required=True)
+    s.add_argument("--subject", required=True)
+    s.add_argument("--body")
+    s.add_argument("--body-file")
+    s.add_argument("--needs", default="answer", choices=NEEDS)
+    s.add_argument("--to", default="coordinator", help="reader name (default coordinator)")
+    s.add_argument("--re", default="-", help="id of an earlier question this follows up")
+    s.add_argument("--session")
+    s.add_argument("--machine")
+    s.add_argument("--kind", default="ask", choices=KINDS, help=argparse.SUPPRESS)
+    s = sub.add_parser("list", help="list open and carried questions")
+    s.add_argument("--for", dest="for_", metavar="NAME")
+    s.add_argument("--status", choices=STATUSES + ("all",))
+    s.add_argument("--kind", default="all", choices=KINDS + ("all",))
+    s.add_argument("--json", action="store_true")
+    s = sub.add_parser("show", help="print one question file")
+    s.add_argument("id")
+    s = sub.add_parser("answer", help="append an answer")
+    s.add_argument("id")
+    s.add_argument("--text", required=True)
+    s.add_argument("--by", default="coordinator")
+    s.add_argument("--status", default="answered", choices=STATUSES[1:])
+    s = sub.add_parser("wait", help="check once whether a question has an answer")
+    s.add_argument("id")
+    s = sub.add_parser("prune", help="move old answered questions to done/")
+    s.add_argument("--days", type=int, default=14)
+    s.add_argument("--dry-run", action="store_true")
+    c = sub.add_parser("canary", help="prove the round trip still works")
+    cs = c.add_subparsers(dest="canary_cmd")
+    d = cs.add_parser("drop")
+    d.add_argument("--machine")
+    k = cs.add_parser("check")
+    k.add_argument("--max-age-hours", type=float, default=2)
+    k.add_argument("--machine")
+    r = cs.add_parser("run")
+    r.add_argument("--max-age-hours", type=float, default=2)
+    r.add_argument("--machine")
+    r.add_argument("--dry-run", action="store_true")
+    return p
+
+
+def main(argv=None, out=print, err=None):
+    err = err or (lambda m: print(m, file=sys.stderr))
+    p = build()
+    try:
+        a = p.parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    handlers = {"send": do_send, "list": do_list, "show": do_show, "answer": do_answer,
+                "wait": do_wait, "prune": do_prune}
+    canary = {"drop": do_canary_drop, "check": do_canary_check, "run": do_canary_run}
+    try:
+        if a.cmd in handlers:
+            return handlers[a.cmd](a, out)
+        if a.cmd == "canary" and a.canary_cmd in canary:
+            return canary[a.canary_cmd](a, out)
+        p.print_usage(sys.stderr)
+        return 2
+    except Fail as e:
+        err("ask: %s" % e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

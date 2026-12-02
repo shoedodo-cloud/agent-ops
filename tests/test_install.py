@@ -8,6 +8,7 @@ import pytest
 
 REPO = Path(__file__).resolve().parent.parent
 MODULES = [
+    "ask",
     "chrome-lanes",
     "context-hygiene",
     "job-health",
@@ -113,7 +114,7 @@ def test_uninstall_of_a_module_that_is_not_installed_fails(env):
     assert "not installed" in r.stderr
 
 
-def test_list_names_all_seven(env):
+def test_list_names_every_module(env):
     r = run(env, "--list")
     assert r.returncode == 0
     assert r.stdout.split() == MODULES
