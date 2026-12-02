@@ -86,6 +86,7 @@ it works when every session follows it, which the paragraph in
 | [context-hygiene](context-hygiene/) | An agent trusts a stale summary, or its memory after a compaction, over the files. | Prints a file inventory at session start and makes every compaction visible to the agent. |
 | [session-usage](session-usage/) | Nothing shows what one session and its subagents used. | Reads the local transcript and prints tokens per model and per subagent, with a list-price estimate. |
 | [ask](ask/) | An agent that needs your yes waits in a chat you are not reading, and the question dies with the session. | A file mailbox: the session leaves a question, you answer in the same file, it reads the answer later. Body text can never pose as an answer. |
+| [waiting](waiting/) | Several sessions each wait for you in their own chat, and there is no single place to look. | Prints one board of open `ask` questions and stop-note lines from your ledgers, rebuilt from files on every run. |
 
 ## Install
 
@@ -117,6 +118,7 @@ installer never edits a config file, never downloads anything and never uses sud
 | context-hygiene | hook | snippet, unverified (no compaction announce) | shell | shell |
 | session-usage | shell | shell (`--codex`) | n/a | n/a |
 | ask | shell | shell | shell | shell, cron |
+| waiting | shell | shell | shell | shell |
 
 ## The tools
 
@@ -283,6 +285,22 @@ OPEN 3m 20300115T094945Z_desk_api_0dc0 api@desk needs:answer - Drop the old user
 
 Fails by: a missing folder, an unreadable file or a sync conflict exits 2 and names it.
 
+### waiting
+
+Several sessions wait for you, each in its own chat. `waiting` prints one board of everything that
+waits: open `ask` questions and "stop note" lines that sessions append to their ledgers with
+`waiting note`. No model keeps the board. It is rebuilt from the files on every run. Written on
+2026-12-02 as a slimmed rewrite of a private tool. One round trip was run by hand on macOS.
+
+```
+$ waiting
+Waiting for you: 2 item(s)
+ask  api   2h05m answer   Drop the old users table?  [20300115T094945Z_desk_api_0dc0]
+note api     12m go       Tests pass. Need a go to deploy to staging.  [20300115T101200Z_api]
+```
+
+Fails by: a source it cannot read is a `CANNOT-TELL` line and exit 2, never an empty board.
+
 ## What the notes-and-ledger design could not carry
 
 session-hooks and context-hygiene are my first design. Each session leaves a dated note. Open
@@ -304,8 +322,8 @@ What replaced it in my own setup:
   inside what I already approved.
 - One scheduler runs every recurring job, instead of one scheduled job per project.
 
-The first is a working rule. The mailbox is in this repo as [ask](ask/). The board, the
-coordinator and the scheduler are not here yet.
+The first is a working rule. The mailbox and the board are in this repo as [ask](ask/) and
+[waiting](waiting/). The coordinator and the scheduler are not here yet.
 
 ## How every tool behaves
 

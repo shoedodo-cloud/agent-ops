@@ -16,6 +16,7 @@ MODULES = [
     "secret-sweep",
     "session-hooks",
     "session-usage",
+    "waiting",
 ]
 
 

@@ -1,0 +1,479 @@
+#!/usr/bin/env python3
+"""waiting: one board, "Waiting for you", of everything that waits for the human.
+
+Built from files on every run, never kept by a model: open questions in the `ask` mailbox and
+open "stop note" lines in markdown ledgers. See REFERENCE below or `waiting --help`.
+
+Python 3.9+, standard library only.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unicodedata
+from datetime import datetime, timezone
+
+REFERENCE = """\
+commands:
+  waiting [board] [--json | --markdown]
+      Print the board. One line per item: source (ask or note), project, age, what is
+      needed, subject, id. Projects in name order, oldest item first within a project.
+  waiting note --project P --stopped TEXT --needs go|answer|hands-on|fyi [--ledger FILE]
+      Append one stop-note line to a ledger. Default ledger: notes/ledger.md at the top of
+      the git repo you are in (else the current folder). The file is created if missing.
+  waiting done ID [--ledger FILE]
+      Tick one open stop note: "- [ ]" becomes "- [x]" on that line. Nothing is deleted.
+      Searches --ledger, else every configured ledger. Exactly one line must match.
+
+stop-note line (fits the session-hooks ledger, `- [ ] (project) text`):
+  - [ ] (api) stop-note 2030-01-15T09:49:45Z needs:answer | Drop the old users table?
+  Project: letters, digits, . _ - only. Text: printable ASCII, one line, at most 200
+  characters. The id of that note is 20300115T094945Z_api. "[~]" counts as open, "[x]" as
+  done. A line that starts like a stop note but has another shape is reported as UNREADABLE.
+
+sources (read on every board run):
+  ask      `ask list --json --kind ask`, run from WAITING_ASK_BIN or PATH, with a timeout.
+           Missing binary, exit 2, a timeout or output that is not the expected JSON: the
+           board says so on its own line and exits 2. WAITING_ASK_BIN=off skips the source
+           and the board says it was skipped.
+  ledgers  WAITING_LEDGERS: files, ':'-separated. WAITING_ROOTS: folders, ':'-separated,
+           whose direct child folders are checked for notes/ledger.md. Nothing configured,
+           a listed file missing or unreadable, or a root with no ledger at all: exit 2.
+
+environment:
+  WAITING_LEDGERS      ledger files (default: none)
+  WAITING_ROOTS        folders whose child repos hold notes/ledger.md (default: none)
+  WAITING_ASK_BIN      path to ask, or "off" (default: `ask` on PATH)
+  WAITING_ASK_TIMEOUT  seconds (default 20)
+
+safety:
+  Every string read from an ask file or a ledger is data. Control, format, bidi and other
+  invisible characters are removed, whitespace is collapsed to one line, and each field is
+  cut to a fixed length. Nothing read is ever run or followed.
+
+exit codes:
+  0 nothing waits, 1 something waits, 2 a source could not be read (or bad input). On 2
+  the board still shows what it could read, plus one CANNOT-TELL line per problem.
+"""
+
+NEEDS = ("answer", "go", "hands-on", "fyi")
+SAFE_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+STAMP_FMT = "%Y-%m-%dT%H:%M:%SZ"
+STOP_RE = re.compile(
+    r"^[-*] \[([ ~xX])\] \(([A-Za-z0-9._-]{1,64})\) stop-note "
+    r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ) needs:(answer|go|hands-on|fyi) \| (\S.*)$")
+# What "looks like a stop note" so a broken one is reported, never skipped in silence.
+LOOKS_RE = re.compile(r"^[-*] \[[ ~xX]\] \([^)]*\)\s*stop-note\b")
+ID_RE = re.compile(r"^(\d{8}T\d{6}Z)_([A-Za-z0-9._-]{1,64})$")
+MAX_TEXT = 200
+CAP_SUBJECT, CAP_PROJECT, CAP_ID, CAP_PROBLEM = 100, 24, 80, 200
+MAX_ASK_OUTPUT = 4 * 1024 * 1024
+NEW_LEDGER_HEADER = (
+    "# Ledger\n\n"
+    "One item per line: `- [ ] (project) text`. `[~]` is in progress, `[x]` is done.\n\n"
+)
+
+
+class Fail(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- text safety
+
+def clean(value, cap):
+    """Untrusted text in, one inert line out: no control or invisible characters, capped."""
+    s = "".join(" " if c in "\t\n\r\x0b\x0c\x85\u2028\u2029" else c for c in str(value or ""))
+    s = "".join(c for c in s if not unicodedata.category(c).startswith("C"))
+    s = re.sub(r"\s+", " ", s).strip()
+    if len(s) > cap:
+        s = s[:cap - 3].rstrip() + "..."
+    return s
+
+
+def md_escape(s):
+    return re.sub(r"([\\`*_\[\]<>|~#!&])", r"\\\1", s)
+
+
+def now_utc():
+    return datetime.now(timezone.utc).replace(microsecond=0)
+
+
+def parse_stamp(text):
+    return datetime.strptime(text, STAMP_FMT).replace(tzinfo=timezone.utc)
+
+
+def age_text(seconds):
+    s = max(0, int(seconds))
+    if s < 3600:
+        return "%dm" % (s // 60)
+    if s < 86400:
+        return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+    return "%dd%02dh" % (s // 86400, s % 86400 // 3600)
+
+
+def split_env(name):
+    return [p for p in os.environ.get(name, "").split(":") if p.strip()]
+
+
+# ---------------------------------------------------------------- ledgers
+
+def note_id(stamp, project):
+    return parse_stamp(stamp).strftime("%Y%m%dT%H%M%SZ") + "_" + project
+
+
+def configured_ledgers():
+    """-> (paths, problems). Problems are CANNOT-TELL texts."""
+    paths, problems = [], []
+    for p in split_env("WAITING_LEDGERS"):
+        paths.append(os.path.expanduser(p))
+    for root in split_env("WAITING_ROOTS"):
+        root = os.path.expanduser(root)
+        try:
+            kids = sorted(os.listdir(root))
+        except OSError as e:
+            problems.append("root %s cannot be read: %s" % (root, e.strerror or e))
+            continue
+        found = [os.path.join(root, k, "notes", "ledger.md") for k in kids
+                 if os.path.isfile(os.path.join(root, k, "notes", "ledger.md"))]
+        if not found:
+            problems.append("root %s has no child folder with notes/ledger.md" % root)
+        paths.extend(found)
+    if not split_env("WAITING_LEDGERS") and not split_env("WAITING_ROOTS"):
+        problems.append("no ledgers configured: set WAITING_LEDGERS (files, ':'-separated) "
+                        "or WAITING_ROOTS (folders of repos with notes/ledger.md)")
+    seen, out = set(), []
+    for p in paths:
+        key = os.path.realpath(p)
+        if key not in seen:
+            seen.add(key)
+            out.append(p)
+    return out, problems
+
+
+def read_lines(path):
+    with open(path, encoding="utf-8") as fh:
+        return fh.read().splitlines()
+
+
+def notes_in(path, now):
+    """-> (open items, problems) for one ledger file."""
+    try:
+        lines = read_lines(path)
+    except (OSError, UnicodeDecodeError) as e:
+        why = getattr(e, "strerror", None) or e
+        return [], ["ledger %s cannot be read: %s" % (path, why)]
+    items, problems = [], []
+    for n, line in enumerate(lines, 1):
+        m = STOP_RE.match(line)
+        if not m:
+            if LOOKS_RE.match(line):
+                problems.append("UNREADABLE: %s:%d: a stop-note line in the wrong shape" % (path, n))
+            continue
+        mark, project, stamp, needs, text = m.groups()
+        if mark in "xX":
+            continue
+        try:
+            when = parse_stamp(stamp)
+        except ValueError:
+            problems.append("UNREADABLE: %s:%d: bad time %s" % (path, n, clean(stamp, 30)))
+            continue
+        items.append({"source": "note", "project": project, "needs": needs,
+                      "subject": clean(text, CAP_SUBJECT), "id": note_id(stamp, project),
+                      "since": stamp, "age_s": max(0, int((now - when).total_seconds())),
+                      "where": "%s:%d" % (path, n)})
+    return items, problems
+
+
+def repo_top(start):
+    d = os.path.abspath(start)
+    while True:
+        if os.path.exists(os.path.join(d, ".git")):
+            return d
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def default_ledger():
+    top = repo_top(os.getcwd()) or os.getcwd()
+    return os.path.join(top, "notes", "ledger.md")
+
+
+def check_text(name, value):
+    if not value or not value.strip():
+        raise Fail("%s is empty" % name)
+    if any(ord(c) < 32 or ord(c) > 126 for c in value):
+        raise Fail("%s must be printable ASCII on one line (no newlines, control characters "
+                   "or emoji)" % name)
+    if len(value) > MAX_TEXT:
+        raise Fail("%s is longer than %d characters" % (name, MAX_TEXT))
+
+
+# ---------------------------------------------------------------- ask
+
+def ask_items(now):
+    """-> (items, problems, note). note is a non-problem line, for a skipped source."""
+    setting = os.environ.get("WAITING_ASK_BIN", "").strip()
+    if setting.lower() == "off":
+        return [], [], "ask: skipped (WAITING_ASK_BIN=off)"
+    binary = os.path.expanduser(setting) if setting else shutil.which("ask")
+    if not binary or not os.path.isfile(binary) or not os.access(binary, os.X_OK):
+        return [], ["ask: not found (put ask on PATH, set WAITING_ASK_BIN, or "
+                    "WAITING_ASK_BIN=off to skip it)"], None
+    try:
+        timeout = float(os.environ.get("WAITING_ASK_TIMEOUT") or 20)
+    except ValueError:
+        return [], ["ask: WAITING_ASK_TIMEOUT is not a number"], None
+    try:
+        r = subprocess.run([binary, "list", "--json", "--kind", "ask"], capture_output=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return [], ["ask: no answer within %gs" % timeout], None
+    except OSError as e:
+        return [], ["ask: cannot run: %s" % (e.strerror or e)], None
+    out = r.stdout.decode("utf-8", "replace")
+    if r.returncode not in (0, 1):
+        said = clean(r.stderr.decode("utf-8", "replace") or out, CAP_PROBLEM)
+        return [], ["ask: exit %d: %s" % (r.returncode, said or "no message")], None
+    if len(r.stdout) > MAX_ASK_OUTPUT:
+        return [], ["ask: output larger than %d bytes" % MAX_ASK_OUTPUT], None
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return [], ["ask: output is not JSON"], None
+    if not isinstance(data, list):
+        return [], ["ask: output is not a JSON list"], None
+    items, problems = [], []
+    for q in data:
+        if not isinstance(q, dict) or not all(isinstance(q.get(k), str) for k in
+                                              ("id", "project", "asked", "needs", "subject")):
+            problems.append("ask: an entry without id, project, asked, needs and subject")
+            continue
+        try:
+            when = parse_stamp(q["asked"])
+        except ValueError:
+            problems.append("ask: %s has a bad asked time" % clean(q["id"], CAP_ID))
+            continue
+        items.append({"source": "ask", "project": clean(q["project"], CAP_PROJECT),
+                      "needs": q["needs"] if q["needs"] in NEEDS else "?",
+                      "subject": clean(q["subject"], CAP_SUBJECT), "id": clean(q["id"], CAP_ID),
+                      "since": q["asked"], "age_s": max(0, int((now - when).total_seconds())),
+                      "where": "ask"})
+    if (r.returncode == 1) != bool(data):
+        problems.append("ask: exit %d does not match %d listed question(s)"
+                        % (r.returncode, len(data)))
+    return items, problems, None
+
+
+# ---------------------------------------------------------------- board
+
+def collect():
+    now = now_utc()
+    items, problems, notes = [], [], []
+    got, probs, skipped = ask_items(now)
+    items += got
+    problems += probs
+    if skipped:
+        notes.append(skipped)
+    paths, probs = configured_ledgers()
+    problems += probs
+    for p in paths:
+        got, probs = notes_in(p, now)
+        items += got
+        problems += probs
+    items.sort(key=lambda i: (i["project"].lower(), -i["age_s"], i["id"]))
+    return items, [clean(p, CAP_PROBLEM) for p in problems], notes
+
+
+def render_text(items, problems, notes):
+    lines = []
+    if items:
+        lines.append("Waiting for you: %d item(s)" % len(items))
+        width = max(len(i["project"]) for i in items)
+        for i in items:
+            lines.append("%-4s %-*s %7s %-8s %s  [%s]" % (
+                i["source"], width, i["project"], age_text(i["age_s"]), i["needs"],
+                i["subject"], i["id"]))
+    elif problems:
+        lines.append("Waiting for you: nothing readable, see CANNOT-TELL below")
+    else:
+        lines.append("Waiting for you: nothing")
+    lines += notes
+    lines += ["CANNOT-TELL: " + p for p in problems]
+    return "\n".join(lines)
+
+
+def render_markdown(items, problems, notes):
+    lines = ["## Waiting for you", ""]
+    if not items:
+        lines.append("Nothing readable." if problems else "Nothing.")
+    for i in items:
+        lines.append("- %s %s %s needs:%s: %s (`%s`)" % (
+            md_escape(i["project"]), i["source"], age_text(i["age_s"]), i["needs"],
+            md_escape(i["subject"]), i["id"].replace("`", "")))
+    if notes or problems:
+        lines.append("")
+    lines += ["- " + md_escape(n) for n in notes]
+    lines += ["- CANNOT-TELL: " + md_escape(p) for p in problems]
+    return "\n".join(lines)
+
+
+def do_board(a, out):
+    items, problems, notes = collect()
+    rc = 2 if problems else (1 if items else 0)
+    if a.json:
+        status = {0: "clear", 1: "waiting", 2: "cannot-tell"}[rc]
+        out(json.dumps({"status": status, "items": items, "problems": problems,
+                        "notes": notes}, indent=1))
+    elif a.markdown:
+        out(render_markdown(items, problems, notes))
+    else:
+        out(render_text(items, problems, notes))
+    return rc
+
+
+# ---------------------------------------------------------------- note / done
+
+def do_note(a, out):
+    if not SAFE_RE.match(a.project or ""):
+        raise Fail("bad --project %r (letters, digits, . _ - only)" % a.project)
+    check_text("--stopped", a.stopped)
+    path = os.path.expanduser(a.ledger) if a.ledger else default_ledger()
+    stamp = now_utc().strftime(STAMP_FMT)
+    line = "- [ ] (%s) stop-note %s needs:%s | %s" % (a.project, stamp, a.needs, a.stopped.strip())
+    if not STOP_RE.match(line):
+        raise Fail("internal: the line would not read back")
+    ident = note_id(stamp, a.project)
+    existing = ""
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as fh:
+                existing = fh.read()
+        except (OSError, UnicodeDecodeError) as e:
+            raise Fail("cannot read %s: %s" % (path, getattr(e, "strerror", None) or e))
+        for ln in existing.splitlines():
+            m = STOP_RE.match(ln)
+            if m and note_id(m.group(3), m.group(2)) == ident:
+                raise Fail("a note %s already exists in %s, wait one second" % (ident, path))
+    try:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        if not os.path.exists(path):
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o644)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(NEW_LEDGER_HEADER)
+            existing = NEW_LEDGER_HEADER
+        lead = "" if not existing or existing.endswith("\n") else "\n"
+        with open(path, "a", encoding="utf-8") as fh:  # O_APPEND: never rewrites the file
+            fh.write(lead + line + "\n")
+    except OSError as e:
+        raise Fail("cannot write %s: %s" % (path, e.strerror or e))
+    out("NOTED: %s %s" % (ident, path))
+    return 0
+
+
+def do_done(a, out):
+    m = ID_RE.match(a.id or "")
+    if not m:
+        raise Fail("bad id %r (expected like 20300115T094945Z_api)" % a.id)
+    if a.ledger:
+        paths = [os.path.expanduser(a.ledger)]
+    else:
+        paths, problems = configured_ledgers()
+        if not paths:
+            raise Fail("CANNOT-TELL: " + "; ".join(problems))
+    hits, ticked = [], 0
+    for p in paths:
+        try:
+            lines = read_lines(p)
+        except (OSError, UnicodeDecodeError) as e:
+            raise Fail("CANNOT-TELL: cannot read %s: %s" % (p, getattr(e, "strerror", None) or e))
+        for n, ln in enumerate(lines):
+            s = STOP_RE.match(ln)
+            if s and note_id(s.group(3), s.group(2)) == a.id:
+                if s.group(1) in "xX":
+                    ticked += 1
+                else:
+                    hits.append((p, n))
+    if not hits:
+        if ticked:
+            out("ALREADY-DONE: %s" % a.id)
+            return 0
+        raise Fail("no open stop note %s in %d ledger(s)" % (a.id, len(paths)))
+    if len(hits) > 1:
+        raise Fail("%d open lines carry id %s, tick it by hand: %s" % (
+            len(hits), a.id, ", ".join("%s:%d" % (p, n + 1) for p, n in hits)))
+    path, n = hits[0]
+    with open(path, encoding="utf-8", newline="") as fh:
+        raw = fh.read()
+    parts = raw.splitlines(True)
+    old = parts[n]
+    if not STOP_RE.match(old.rstrip("\r\n")):
+        raise Fail("CANNOT-TELL: %s changed while reading, try again" % path)
+    parts[n] = old[:2] + "[x]" + old[5:]
+    mode = os.stat(path).st_mode & 0o777
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(os.path.abspath(path)), prefix=".ledger-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
+            fh.write("".join(parts))
+        os.chmod(tmp, mode)
+        with open(path, encoding="utf-8", newline="") as fh:
+            if fh.read() != raw:
+                raise Fail("CANNOT-TELL: %s changed while ticking, try again" % path)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+    out("DONE: %s %s:%d" % (a.id, path, n + 1))
+    return 0
+
+
+# ---------------------------------------------------------------- cli
+
+def build():
+    p = argparse.ArgumentParser(
+        prog="waiting", formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="One board of everything that waits for you: open ask questions and open "
+                    "stop notes in markdown ledgers. Rebuilt from files on every run.",
+        epilog=REFERENCE)
+    sub = p.add_subparsers(dest="cmd")
+    for target in (p, sub.add_parser("board", help="print the board (the default)")):
+        g = target.add_mutually_exclusive_group()
+        g.add_argument("--json", action="store_true", default=argparse.SUPPRESS)
+        g.add_argument("--markdown", action="store_true", default=argparse.SUPPRESS)
+    s = sub.add_parser("note", help="append one stop-note line to a ledger")
+    s.add_argument("--project", required=True)
+    s.add_argument("--stopped", required=True, help="one line: where you stopped, what you need")
+    s.add_argument("--needs", required=True, choices=NEEDS)
+    s.add_argument("--ledger")
+    s = sub.add_parser("done", help="tick one open stop note")
+    s.add_argument("id")
+    s.add_argument("--ledger")
+    return p
+
+
+def main(argv=None, out=print, err=None):
+    err = err or (lambda m: print(m, file=sys.stderr))
+    try:
+        a = build().parse_args(argv)
+    except SystemExit as e:
+        return 2 if e.code else 0
+    try:
+        if a.cmd == "note":
+            return do_note(a, out)
+        if a.cmd == "done":
+            return do_done(a, out)
+        a.json = getattr(a, "json", False)
+        a.markdown = getattr(a, "markdown", False)
+        return do_board(a, out)
+    except Fail as e:
+        err("waiting: %s" % e)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
