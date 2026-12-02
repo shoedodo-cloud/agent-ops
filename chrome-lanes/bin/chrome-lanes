@@ -37,6 +37,7 @@ Usage:
         of another session is NOT YOURS (exit 4) unless --force.
   chrome-lanes status
         List every lease. Clears leases whose session is gone or whose TTL ran out.
+        With a shared folder, also other machines' leases and one line on the folder.
   chrome-lanes guard
         Claude Code PreToolUse hook for the Claude in Chrome tools (hook JSON on
         stdin). Stamps this session's leases with the time of use. Exits 2 once,
@@ -68,6 +69,9 @@ Environment (every default stated):
   CHROME_LANES_CHROME_BIN     Chrome command for `open` on Linux. Default google-chrome.
   CHROME_LANES_HOSTS          optional, several machines: "name=ssh-host,name=ssh-host".
                               Unset (the default): nothing ever goes over ssh.
+  CHROME_LANES_SHARED_DIR     optional, several machines: a folder every machine syncs or
+                              mounts, e.g. ~/Sync/chrome-lanes. Unset (the default) or no
+                              such folder: nothing is read or written there. Never created.
 
 Several machines (only when CHROME_LANES_HOSTS is set): a claim on a profile that
 lives on another machine also places a copy of the lease there, so sessions on
@@ -77,6 +81,18 @@ fails the claim. Leases from another machine are trusted until they expire
 (--ttl, default 4 h). The names must match each machine's CHROME_LANES_MACHINE.
 Plumbing for the remote end, not for hand use: lease-put JSON, lease-del ID,
 lease-taken JSON.
+
+Shared folder (only when CHROME_LANES_SHARED_DIR names an existing folder): each
+machine writes only its own file there, chrome-turn.MACHINE.json (its live local
+leases and a written time), after claim, release and status, and from the guard
+at most every 30 s. One writer per file, so the sync tool never sees a conflict.
+A claim reads the other machines' files: a lease there means HELD (exit 4) when
+it is on the profile being claimed or on a profile that lives on this machine.
+--force, the idle takeover and --no-takeover work as for local leases. A file
+older than 4 h is ignored with a note, a lease past its expiry is ignored, and a
+file that cannot be read is reported on stderr. When the file was written, a
+missing or failed ssh copy is a note instead of a WARNING. status lists the
+other machines' leases and the folder's state.
 
 Exit codes: 0 ok. 1 Chrome's profile list could not be read. 2 usage error, or
 a name or id that matches nothing or more than one row. 3 --cached and no
@@ -660,13 +676,39 @@ def _claim_once(argv):
             pass
         delete_remote_lease(other)
 
+    # Optional shared folder: leases other machines published there. One counts when it is on
+    # the profile being claimed, or on a profile that lives on THIS machine (the ones whose
+    # selection a session here would flip). Off unless CHROME_LANES_SHARED_DIR names a folder.
+    peer, notes, _ = shared_leases()
+    for line in notes:
+        print(line, file=sys.stderr)
+    here = {r.get("deviceId") for r in rows if (r.get("machine") or machine_name()) == machine_name()}
+    for other in peer:
+        if other["deviceId"] != device_id and other["deviceId"] not in here:
+            continue
+        idle, take = idle_text(other), force
+        if not take and not no_takeover and idle_minutes(other) >= limit:
+            take = True; idle += f", over the {limit} min stuck threshold"
+        if not take:
+            print(f"HELD: the Chrome turn belongs to pid {other.get('pid')} on {other['machine']}, project "
+                  f"{other['project']}, in {other['profileName']} since {other.get('since')} ({idle}), "
+                  f"seen through the shared folder. One session drives Chrome at a time. Queue for it: "
+                  f"repeat `chrome-lanes claim {name!r} --wait 590` until it returns the turn, doing other "
+                  f"work meanwhile. Use --force only if the user says so.", file=sys.stderr)
+            return 4
+        print(f"TAKEN OVER the Chrome turn from pid {other.get('pid')} on {other['machine']}, project "
+              f"{other['project']} ({other['profileName']}, {idle}), seen through the shared folder",
+              file=sys.stderr)
+        _mark_taken(other, my_pid, project)
+
     now = datetime.now(timezone.utc)
     lease = {"deviceId": device_id, "profileName": row.get("profileName"), "pid": my_pid,
              "project": project, "since": now.isoformat(), "last_used": now.isoformat(),
              "machine": machine_name(), "expires": (now + timedelta(hours=ttl_hours)).isoformat()}
     write_lease(lease)
     print(f"claimed: {row.get('profileName')} {device_id} pid {my_pid}")
-    place_remote_lease(row, lease)
+    shared = publish_shared()           # the shared folder carries the claim when ssh cannot
+    place_remote_lease(row, lease, shared=shared)
     try:
         write_snapshot(scan())
     except Exception:
@@ -735,9 +777,6 @@ def cmd_release(argv):
 
 def cmd_status(argv):
     leases = lease_files()
-    if not leases:
-        print("no leases")
-        return 0
     for path, lease in leases:
         machine = lease.get("machine")
         remote = bool(machine) and machine != machine_name()
@@ -755,6 +794,18 @@ def cmd_status(argv):
         else:
             print(f"{label} pid {lease.get('pid')} alive project {safe_name(lease.get('project'))} "
                   f"since {lease.get('since')} ({idle_text(lease)})")
+    peer, notes, peers = shared_leases()      # read after the clean-up above, so the local file wins
+    if not leases and not peer:
+        print("no leases")
+    for lease in peer:
+        print(f"{lease['profileName']} {lease['deviceId']} held on {lease['machine']} (shared folder) "
+              f"pid {lease.get('pid')} project {lease['project']} since {lease.get('since')} "
+              f"({idle_text(lease)}) expires {lease.get('expires')}")
+    for line in notes:
+        print(line, file=sys.stderr)
+    line = shared_line(peers)
+    if line:
+        print(line)
     return 0
 
 
@@ -855,12 +906,16 @@ def cmd_guard(argv):
         print(taken, file=sys.stderr)
         return 2
     pid, now = session_pid(), datetime.now(timezone.utc)
+    stamped = False
     for _path, lease in lease_files():
         if not is_mine(lease, pid):
             continue
         lease["last_used"] = now.isoformat()
         write_lease(lease)
         refresh_remote_lease(lease, now)
+        stamped = True
+    if stamped:
+        publish_shared(min_age=SHARED_GUARD_SECONDS)    # peers see the holder is active, throttled
     return 0
 
 
@@ -934,18 +989,28 @@ def remote_call(name, args):
     return proc.returncode, (proc.stdout + proc.stderr).strip()
 
 
-def place_remote_lease(row, lease):
-    """Copy the lease to the machine that owns the profile. Warns, never fails the claim."""
+def place_remote_lease(row, lease, shared=False):
+    """Copy the lease to the machine that owns the profile. Warns, never fails the claim.
+    shared=True: this machine's shared-folder file was just written, so the lease reaches the
+    owner that way too, and a missing or failed ssh copy is only a note."""
     owner = row.get("machine")
     if not owner or owner == machine_name():
         return
     if owner not in hosts_map():
+        if shared:
+            print(f"note: no CHROME_LANES_HOSTS entry for {owner!r}; the lease reached it through "
+                  f"the shared folder instead", file=sys.stderr)
+            return
         print(f"WARNING: {row.get('profileName')} is listed under machine {owner!r}, which has no "
               f"entry in CHROME_LANES_HOSTS. No lease copy placed there. Run `chrome-lanes snapshot`, "
               f"and tell the user the profile is in use.", file=sys.stderr)
         return
     rc, out = remote_call(owner, ["lease-put", json.dumps(lease)])
     if rc != 0:
+        if shared:
+            print(f"note: ssh lease copy on {owner} not written ({out}); the lease reached {owner} "
+                  f"through the shared folder instead", file=sys.stderr)
+            return
         print(f"WARNING: lease copy on {owner} not written: {out}. Tell the user that "
               f"{row.get('profileName')} is in use.", file=sys.stderr)
         return
@@ -1037,6 +1102,177 @@ def peer_rows(seen):
             if did:
                 seen.add(did)
     return out
+
+
+# ---------- optional: leases shared through a synced folder (off unless CHROME_LANES_SHARED_DIR) ----------
+
+SHARED_GUARD_SECONDS = 30       # the guard runs before every browser call; rewrite at most this often
+SHARED_FILE = re.compile(r"chrome-turn\.(.+)\.json")
+_LEASE_KEYS = ("deviceId", "profileName", "project", "pid", "since", "last_used", "expires", "machine")
+
+
+def shared_dir():
+    """The shared folder when the feature is on (variable set AND folder exists), else None.
+    This tool never creates the folder."""
+    raw = os.environ.get("CHROME_LANES_SHARED_DIR", "").strip()
+    if not raw:
+        return None
+    d = os.path.expanduser(raw)
+    return d if os.path.isdir(d) else None
+
+
+def publish_shared(min_age=0.0):
+    """Write this machine's chrome-turn.<machine>.json: its live local leases plus a timestamp.
+    One writer per file, so a sync tool never sees a conflict. True when written (or younger than
+    min_age seconds), False when the feature is off (silent) or the write failed (one stderr line)."""
+    d = shared_dir()
+    if d is None:
+        return False
+    me = machine_name()
+    if not SAFE_ID.fullmatch(me):
+        print(f"WARNING: shared folder: machine name {safe_name(me)!r} is not usable in a file name, "
+              f"nothing written. Set CHROME_LANES_MACHINE.", file=sys.stderr)
+        return False
+    path = os.path.join(d, f"chrome-turn.{me}.json")
+    if min_age:
+        try:
+            if time.time() - os.path.getmtime(path) < min_age:
+                return True
+        except OSError:
+            pass
+    live = []
+    for _path, lease in lease_files():
+        if (lease.get("machine") or me) == me and lease_alive(lease):
+            out = {k: lease.get(k) for k in _LEASE_KEYS}
+            out["machine"] = me
+            live.append(out)
+    try:
+        _atomic_json(path, {"machine": me, "written": now_iso(), "leases": live})
+    except OSError as e:
+        print(f"WARNING: shared folder: cannot write {os.path.basename(path)}: {e}", file=sys.stderr)
+        return False
+    return True
+
+
+def _iso_or_none(value):
+    """A timestamp from a peer file, re-rendered by this script, or None when unreadable."""
+    try:
+        t = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=timezone.utc)
+    return t.isoformat()
+
+
+def _clean_peer_lease(lease, machine):
+    """A lease from a peer file, reduced to known fields with every printed value made safe.
+    None when it has no usable device id."""
+    if not isinstance(lease, dict):
+        return None
+    did = lease.get("deviceId")
+    if not isinstance(did, str) or not SAFE_ID.fullmatch(did):
+        return None
+    pid = lease.get("pid")
+    return {"deviceId": did, "profileName": safe_name(lease.get("profileName")),
+            "project": safe_name(lease.get("project")),
+            "pid": pid if isinstance(pid, int) and not isinstance(pid, bool) else None,
+            "since": _iso_or_none(lease.get("since")), "last_used": _iso_or_none(lease.get("last_used")),
+            "expires": _iso_or_none(lease.get("expires")),
+            "machine": safe_name(lease.get("machine") or machine)}
+
+
+def _age_text(minutes):
+    return f"{minutes // 60}h {minutes % 60:02d}m old" if minutes >= 60 else f"{minutes}m old"
+
+
+def read_shared():
+    """Every OTHER machine's chrome-turn file. Returns (peers, notes). peers: one dict per readable
+    file {"machine", "age_min", "stale", "leases"}; leases only when the file is fresh, each alive by
+    its own "expires". notes: one stderr-ready line per file that was stale, unreadable or
+    malformed, so a file that could not be judged is never skipped in silence. ([], []) when off."""
+    d = shared_dir()
+    if d is None:
+        return [], []
+    me, now = machine_name(), datetime.now(timezone.utc)
+    try:
+        names = sorted(os.listdir(d))
+    except OSError as e:
+        return [], [f"WARNING: shared folder: cannot list it ({e}); other machines' leases not read"]
+    peers, notes = [], []
+    for fname in names:
+        m = SHARED_FILE.fullmatch(fname)
+        if not m or m.group(1) == me:
+            continue
+        shown = safe_name(fname, 96)
+        try:
+            with open(os.path.join(d, fname)) as f:
+                data = json.load(f)
+            if not isinstance(data, dict) or not isinstance(data.get("leases"), list):
+                raise ValueError("no leases list")
+            written = _iso_or_none(data.get("written"))
+            if written is None:
+                raise ValueError("no readable 'written' time")
+        except (OSError, ValueError) as e:
+            notes.append(f"WARNING: shared folder: cannot read {shown} ({safe_name(e, 120)}); "
+                         f"its leases are not counted")
+            continue
+        machine = safe_name(data.get("machine") if isinstance(data.get("machine"), str) else m.group(1))
+        if machine == me:
+            continue
+        age = max(0, int((now - datetime.fromisoformat(written)).total_seconds() // 60))
+        stale = age >= LEASE_TTL_HOURS * 60
+        leases = []
+        if stale:
+            notes.append(f"note: shared folder: {shown} is {_age_text(age)} (over the "
+                         f"{LEASE_TTL_HOURS:g} h lease expiry), ignored")
+        else:
+            for raw in data["leases"]:
+                lease = _clean_peer_lease(raw, machine)
+                if lease and lease["machine"] != me and lease_alive(lease):
+                    leases.append(lease)
+        peers.append({"machine": machine, "age_min": age, "stale": stale, "leases": leases})
+    return peers, notes
+
+
+def shared_leases():
+    """(leases, notes, peers): live peer leases from the shared folder, minus any whose device id
+    has a live lease in this machine's own lease dir (the local file wins)."""
+    peers, notes = read_shared()
+    local = {l.get("deviceId") for _, l in lease_files() if lease_alive(l)}
+    return [l for p in peers for l in p["leases"] if l["deviceId"] not in local], notes, peers
+
+
+def shared_line(peers):
+    """One status line on the shared folder. None when the variable is unset."""
+    raw = os.environ.get("CHROME_LANES_SHARED_DIR", "").strip()
+    if not raw:
+        return None
+    d = shared_dir()
+    if d is None:
+        return f"shared folder: off (no folder at {raw})"
+    bits = [f"{p['machine']} {_age_text(p['age_min'])}" + (", stale" if p["stale"] else "") for p in peers]
+    return f"shared folder: {d} (peers: {', '.join(bits) if bits else 'none'})"
+
+
+def publishes(fn):
+    """After the command, rewrite this machine's shared file (it may have written or removed
+    leases). A problem there never changes the command's result."""
+    def wrapper(*a, **k):
+        try:
+            return fn(*a, **k)
+        finally:
+            try:
+                publish_shared()
+            except Exception as e:      # noqa: BLE001 - say it, never fail the command
+                print(f"WARNING: shared folder: not updated ({e})", file=sys.stderr)
+    wrapper.__name__, wrapper.__doc__ = fn.__name__, fn.__doc__
+    return wrapper
+
+
+cmd_claim = publishes(cmd_claim)        # defined above; wrapped here, after publishes exists
+cmd_release = publishes(cmd_release)
+cmd_status = publishes(cmd_status)
 
 
 def _plumbing(cmd, argv):

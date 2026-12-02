@@ -62,6 +62,7 @@ Environment variables only. No config file.
 | `CHROME_LANES_EXTENSION_ID` | Claude in Chrome's id | extension storage to read |
 | `CHROME_LANES_CHROME_BIN` | `google-chrome` | Chrome command for `open` on Linux |
 | `CHROME_LANES_HOSTS` | unset | several machines, `name=ssh-host,name=ssh-host` |
+| `CHROME_LANES_SHARED_DIR` | unset | several machines, a folder they all sync or mount, e.g. `~/Sync/chrome-lanes` |
 | `CLAUDE_PID` | set by Claude Code | identifies the session. Without it: first non-shell parent |
 
 Profile root defaults: macOS `~/Library/Application Support/Google/Chrome`, Linux
@@ -76,6 +77,16 @@ The copy is written without reading the leases already on that machine: a sessio
 the turn there is not checked and not told, and its lease file is replaced when it is on the
 same profile. The snippet's SessionStart hook runs `snapshot` without `--peers`, so the other
 machines' lists are as old as your last `snapshot --peers`.
+
+**Shared folder.** Set `CHROME_LANES_SHARED_DIR` to any folder both machines sync or mount
+(Syncthing, a network share) to close that gap; it works with or without `CHROME_LANES_HOSTS`.
+Each machine writes only its own file there, `chrome-turn.MACHINE.json` (its live leases and a
+written time), after `claim`, `release` and `status`, and from the guard at most every 30 s.
+One writer per file, so the sync tool never makes a conflict copy. A claim reads the other
+machines' files and answers HELD when a lease there is on the profile being claimed or on a
+profile that lives on this machine. `--force`, the idle takeover and `--no-takeover` work as for
+local leases. `status` lists those leases and one line on the folder. The tool never creates
+the folder: unset or missing means off, and nothing is read or written.
 
 ## Harness snippets
 
@@ -104,7 +115,13 @@ so they exist for Claude Code only. Codex and OpenCode sessions can still run `c
   `(unreadable storage, N files)`, never `(never connected)`.
 - A lease whose timestamp cannot be read counts as stuck, so it cannot hold the turn forever.
 - A remote lease copy that fails warns on stderr and asks the agent to tell the user. The
-  claim itself still succeeds.
+  claim itself still succeeds. With the shared folder written, it is a `note:` instead, since
+  the lease reached the other machine that way.
+- A peer file in the shared folder that cannot be read or has no leases list: a WARNING on
+  stderr, its leases are not counted, the claim goes on. A peer file older than 4 h: a note,
+  ignored. A lease in it past its `expires`: ignored. Names from peer files are printed cleaned,
+  and a device id that is not a plain id is dropped.
+- The shared file cannot be written: a WARNING on stderr; the command's result is unchanged.
 - A bad `CHROME_LANES_STALE_MINUTES` or `CHROME_LANES_HOSTS` entry: a note on stderr, the
   default is used or the entry ignored.
 - The guard never blocks on anything except delivering a takeover note once.
@@ -124,3 +141,7 @@ so they exist for Claude Code only. Codex and OpenCode sessions can still run `c
 - It depends on the extension's storage keys `bridgeDeviceId` and `bridgeDisplayName`. If a
   future version renames them, every row shows `(never connected)`.
 - Several machines need key-based ssh (`BatchMode=yes`) and python3 3.9 or newer on each one.
+- The shared folder is only as current as its sync. Two sessions on two machines that claim
+  within the sync delay can both get the turn. A takeover of a lease seen there tells the old
+  holder only through ssh, so without a `CHROME_LANES_HOSTS` entry for its machine it is not
+  told (a WARNING says so).

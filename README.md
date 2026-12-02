@@ -46,7 +46,8 @@ chrome-lanes fixes this from the outside, without touching the extension:
 - **More than one machine.** `snapshot --peers` fetches another machine's profiles over ssh into
   the same list. A claim on one of them places a copy of the lease on that machine, so sessions
   that claim there afterwards see HELD. It does not check that machine for a session that
-  already holds the turn there.
+  already holds the turn there. Point `CHROME_LANES_SHARED_DIR` at a folder the machines sync or
+  mount, and a claim also reads the leases every other machine published there.
 - **A second lane beside it.** The Playwright MCP in extension mode reaches only the profile
   where you installed its extension. Keep that one profile signed out of your accounts and a
   research job can run there while another session holds Claude in Chrome. This lane is a setup
